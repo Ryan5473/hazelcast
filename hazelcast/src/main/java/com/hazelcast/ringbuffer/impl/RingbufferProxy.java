@@ -146,7 +146,7 @@ public class RingbufferProxy<E> extends AbstractDistributedObject<RingbufferServ
     }
 
     @Override
-    public CompletionStage<Long> addAsync(@Nonnull E item, @Nonnull OverflowPolicy overflowPolicy) {
+    public CompletionStage<Long> addAsync(@Nonnull E item) {
         checkNotNull(item, "item can't be null");
         checkNotNull(overflowPolicy, "overflowPolicy can't be null");
 

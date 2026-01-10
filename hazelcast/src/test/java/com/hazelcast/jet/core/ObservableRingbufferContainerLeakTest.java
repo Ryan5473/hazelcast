@@ -22,7 +22,6 @@ import com.hazelcast.internal.services.ObjectNamespace;
 import com.hazelcast.jet.JetService;
 import com.hazelcast.jet.Observable;
 import com.hazelcast.jet.impl.execution.DoneItem;
-import com.hazelcast.ringbuffer.OverflowPolicy;
 import com.hazelcast.ringbuffer.Ringbuffer;
 import com.hazelcast.ringbuffer.impl.RingbufferContainer;
 import com.hazelcast.ringbuffer.impl.RingbufferService;
@@ -60,7 +59,7 @@ public class ObservableRingbufferContainerLeakTest extends JetTestSupport {
 
         Observable<Object> obs = jet.getObservable("my-observable");
         ringbuffer.add(42);
-        ringbuffer.addAsync(DoneItem.DONE_ITEM, OverflowPolicy.OVERWRITE);
+        ringbuffer.addAsync(DoneItem.DONE_ITEM);
 
         Iterator<Object> it = obs.iterator();
         it.hasNext();

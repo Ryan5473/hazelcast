@@ -134,7 +134,7 @@ public class ClientRingbufferProxy<E> extends ClientProxy implements Ringbuffer<
     }
 
     @Override
-    public InternalCompletableFuture<Long> addAsync(@Nonnull E item, @Nonnull OverflowPolicy overflowPolicy) {
+    public InternalCompletableFuture<Long> addAsync(@Nonnull E item) {
         checkNotNull(item, "item can't be null");
         checkNotNull(overflowPolicy, "overflowPolicy can't be null");
 

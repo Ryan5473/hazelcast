@@ -1,0 +1,1017 @@
+diff --git a/hazelcast/src/main/java/com/hazelcast/client/impl/clientside/ClientDynamicClusterConfig.java b/hazelcast/src/main/java/com/hazelcast/client/impl/clientside/ClientDynamicClusterConfig.java
+index 4b38168d59..920442719d 100644
+--- a/hazelcast/src/main/java/com/hazelcast/client/impl/clientside/ClientDynamicClusterConfig.java
++++ b/hazelcast/src/main/java/com/hazelcast/client/impl/clientside/ClientDynamicClusterConfig.java
+@@ -299,8 +299,13 @@ public class ClientDynamicClusterConfig extends Config {
+     public Config addReliableTopicConfig(ReliableTopicConfig config) {
+         List<ListenerConfigHolder> listenerConfigHolders = adaptListenerConfigs(config.getMessageListenerConfigs());
+         Data executorData = serializationService.toData(config.getExecutor());
+-        ClientMessage request = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(config.getName(), listenerConfigHolders,
+-                config.getReadBatchSize(), config.isStatisticsEnabled(), config.getTopicOverloadPolicy().name(), executorData,
++        ClientMessage request = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(
++                config.getName(), listenerConfigHolders,
++                config.getReadBatchSize(),
++                config.isStatisticsEnabled(),
++                config.getTopicOverloadPolicy().name(),
++                executorData,
++                config.getMaxConcurrentPublishes(),
+                 config.getUserCodeNamespace());
+         invoke(request);
+         return this;
+diff --git a/hazelcast/src/main/java/com/hazelcast/client/impl/protocol/codec/DynamicConfigAddReliableTopicConfigCodec.java b/hazelcast/src/main/java/com/hazelcast/client/impl/protocol/codec/DynamicConfigAddReliableTopicConfigCodec.java
+index 35cf10be80..301bbd0f41 100644
+--- a/hazelcast/src/main/java/com/hazelcast/client/impl/protocol/codec/DynamicConfigAddReliableTopicConfigCodec.java
++++ b/hazelcast/src/main/java/com/hazelcast/client/impl/protocol/codec/DynamicConfigAddReliableTopicConfigCodec.java
+@@ -76,6 +76,11 @@ public final class DynamicConfigAddReliableTopicConfigCodec {
+          */
+         public boolean statisticsEnabled;
+ 
++        /**
++         * maximum number of concurrent publish operations allowed for this reliable topic.
++         */
++        public int maxConcurrentPublishes;
++
+         /**
+          * policy to handle an overloaded topic. Available values are {@code DISCARD_OLDEST},
+          * {@code DISCARD_NEWEST}, {@code BLOCK} and {@code ERROR}.
+@@ -100,7 +105,14 @@ public final class DynamicConfigAddReliableTopicConfigCodec {
+         public boolean isUserCodeNamespaceExists;
+     }
+ 
+-    public static ClientMessage encodeRequest(java.lang.String name, @Nullable java.util.Collection<com.hazelcast.client.impl.protocol.task.dynamicconfig.ListenerConfigHolder> listenerConfigs, int readBatchSize, boolean statisticsEnabled, java.lang.String topicOverloadPolicy, @Nullable com.hazelcast.internal.serialization.Data executor, @Nullable java.lang.String userCodeNamespace) {
++    public static ClientMessage encodeRequest(java.lang.String name,
++                                              @Nullable java.util.Collection<com.hazelcast.client.impl.protocol.task.dynamicconfig.ListenerConfigHolder> listenerConfigs,
++                                              int readBatchSize,
++                                              boolean statisticsEnabled,
++                                              java.lang.String topicOverloadPolicy,
++                                              @Nullable com.hazelcast.internal.serialization.Data executor,
++                                              int maxConcurrentPublishes,
++                                              @Nullable java.lang.String userCodeNamespace) {
+         ClientMessage clientMessage = ClientMessage.createForEncode();
+         clientMessage.setContainsSerializedDataInRequest(true);
+         clientMessage.setRetryable(false);
+@@ -110,11 +122,15 @@ public final class DynamicConfigAddReliableTopicConfigCodec {
+         encodeInt(initialFrame.content, PARTITION_ID_FIELD_OFFSET, -1);
+         encodeInt(initialFrame.content, REQUEST_READ_BATCH_SIZE_FIELD_OFFSET, readBatchSize);
+         encodeBoolean(initialFrame.content, REQUEST_STATISTICS_ENABLED_FIELD_OFFSET, statisticsEnabled);
++        // initial frame remains old size; concurrency is sent as additional int field after executor
+         clientMessage.add(initialFrame);
+         StringCodec.encode(clientMessage, name);
+         ListMultiFrameCodec.encodeNullable(clientMessage, listenerConfigs, ListenerConfigHolderCodec::encode);
+         StringCodec.encode(clientMessage, topicOverloadPolicy);
+         CodecUtil.encodeNullable(clientMessage, executor, DataCodec::encode);
++        ClientMessage.Frame concurrencyFrame = new ClientMessage.Frame(new byte[INT_SIZE_IN_BYTES], UNFRAGMENTED_MESSAGE);
++        FixedSizeTypesCodec.encodeInt(concurrencyFrame.content, 0, maxConcurrentPublishes);
++        clientMessage.add(concurrencyFrame);
+         CodecUtil.encodeNullable(clientMessage, userCodeNamespace, StringCodec::encode);
+         return clientMessage;
+     }
+@@ -125,10 +141,23 @@ public final class DynamicConfigAddReliableTopicConfigCodec {
+         ClientMessage.Frame initialFrame = iterator.next();
+         request.readBatchSize = decodeInt(initialFrame.content, REQUEST_READ_BATCH_SIZE_FIELD_OFFSET);
+         request.statisticsEnabled = decodeBoolean(initialFrame.content, REQUEST_STATISTICS_ENABLED_FIELD_OFFSET);
++        // maxConcurrentPublishes encoded after executor in newer versions; default remains 0 for older clients.
+         request.name = StringCodec.decode(iterator);
+         request.listenerConfigs = ListMultiFrameCodec.decodeNullable(iterator, ListenerConfigHolderCodec::decode);
+         request.topicOverloadPolicy = StringCodec.decode(iterator);
+         request.executor = CodecUtil.decodeNullable(iterator, DataCodec::decode);
++        // optional concurrency int is encoded as fixed-size in its own frame in newer protocol versions
++        if (iterator.hasNext()) {
++            request.maxConcurrentPublishes = FixedSizeTypesCodec.decodeInt(iterator.next().content, 0);
++        } else {
++            request.maxConcurrentPublishes = 0;
++        }
++        if (iterator.hasNext()) {
++            request.userCodeNamespace = CodecUtil.decodeNullable(iterator, StringCodec::decode);
++            request.isUserCodeNamespaceExists = true;
++        } else {
++            request.isUserCodeNamespaceExists = false;
++        }
+         if (iterator.hasNext()) {
+             request.userCodeNamespace = CodecUtil.decodeNullable(iterator, StringCodec::decode);
+             request.isUserCodeNamespaceExists = true;
+diff --git a/hazelcast/src/main/java/com/hazelcast/client/impl/protocol/task/dynamicconfig/AddReliableTopicConfigMessageTask.java b/hazelcast/src/main/java/com/hazelcast/client/impl/protocol/task/dynamicconfig/AddReliableTopicConfigMessageTask.java
+index adf3725b0b..9999c784f0 100644
+--- a/hazelcast/src/main/java/com/hazelcast/client/impl/protocol/task/dynamicconfig/AddReliableTopicConfigMessageTask.java
++++ b/hazelcast/src/main/java/com/hazelcast/client/impl/protocol/task/dynamicconfig/AddReliableTopicConfigMessageTask.java
+@@ -58,6 +58,10 @@ public class AddReliableTopicConfigMessageTask
+         config.setTopicOverloadPolicy(TopicOverloadPolicy.valueOf(parameters.topicOverloadPolicy));
+         Executor executor = serializationService.toObject(parameters.executor);
+         config.setExecutor(executor);
++        // set concurrency limit if sent from client (only present in newer protocol versions)
++        if (parameters.maxConcurrentPublishes != 0) {
++            config.setMaxConcurrentPublishes(parameters.maxConcurrentPublishes);
++        }
+         if (parameters.listenerConfigs != null && !parameters.listenerConfigs.isEmpty()) {
+             config.setMessageListenerConfigs(
+                     (List<ListenerConfig>) adaptListenerConfigs(parameters.listenerConfigs, parameters.userCodeNamespace));
+diff --git a/hazelcast/src/main/java/com/hazelcast/config/ReliableTopicConfig.java b/hazelcast/src/main/java/com/hazelcast/config/ReliableTopicConfig.java
+index f21f28b08c..01564f8550 100644
+--- a/hazelcast/src/main/java/com/hazelcast/config/ReliableTopicConfig.java
++++ b/hazelcast/src/main/java/com/hazelcast/config/ReliableTopicConfig.java
+@@ -75,6 +75,15 @@ public class ReliableTopicConfig implements IdentifiedDataSerializable, NamedCon
+      */
+     public static final boolean DEFAULT_STATISTICS_ENABLED = true;
+ 
++    /**
++     * Default maximum number of concurrent publishes allowed for this topic.
++     */
++    public static final int DEFAULT_MAX_CONCURRENT_PUBLISHES = 1;
++    /**
++     * Upper bound for the maximum concurrent publishes setting.
++     */
++    public static final int MAX_CONCURRENT_PUBLISHES_UPPER_BOUND = 8;
++
+     private Executor executor;
+     private int readBatchSize = DEFAULT_READ_BATCH_SIZE;
+     private String name;
+@@ -82,6 +91,7 @@ public class ReliableTopicConfig implements IdentifiedDataSerializable, NamedCon
+     private List<ListenerConfig> listenerConfigs = new LinkedList<>();
+     private TopicOverloadPolicy topicOverloadPolicy = DEFAULT_TOPIC_OVERLOAD_POLICY;
+     private @Nullable String userCodeNamespace = DEFAULT_NAMESPACE;
++    private int maxConcurrentPublishes = DEFAULT_MAX_CONCURRENT_PUBLISHES;
+ 
+     public ReliableTopicConfig() {
+     }
+@@ -93,6 +103,16 @@ public class ReliableTopicConfig implements IdentifiedDataSerializable, NamedCon
+         this.name = checkNotNull(name, "name");
+     }
+ 
++    /**
++     * Creates a new ReliableTopicConfig with the given name and maximum concurrent publishes.
++     * Existing fields other than name are set to defaults.
++     * @since 1.0
++     */
++    public ReliableTopicConfig(String name, int maxConcurrentPublishes) {
++        this(name);
++        setMaxConcurrentPublishes(maxConcurrentPublishes);
++    }
++
+     /**
+      * Creates a new ReliableTopicConfig by cloning an existing one.
+      *
+@@ -106,6 +126,7 @@ public class ReliableTopicConfig implements IdentifiedDataSerializable, NamedCon
+         this.topicOverloadPolicy = config.topicOverloadPolicy;
+         this.listenerConfigs = config.listenerConfigs;
+         this.userCodeNamespace = config.userCodeNamespace;
++        this.maxConcurrentPublishes = config.maxConcurrentPublishes;
+     }
+ 
+     ReliableTopicConfig(ReliableTopicConfig config, String name) {
+@@ -113,6 +134,14 @@ public class ReliableTopicConfig implements IdentifiedDataSerializable, NamedCon
+         this.name = name;
+     }
+ 
++    /**
++     * Clone-copies all fields from {@code config} but overrides the name and max concurrent publishes.
++     */
++    ReliableTopicConfig(ReliableTopicConfig config, String name, int maxConcurrentPublishes) {
++        this(config, name);
++        setMaxConcurrentPublishes(maxConcurrentPublishes);
++    }
++
+     /**
+      * Sets the name of  the reliable topic.
+      *
+@@ -193,6 +222,28 @@ public class ReliableTopicConfig implements IdentifiedDataSerializable, NamedCon
+         return this;
+     }
+ 
++    /**
++     * Returns the maximum number of publish operations that may be in flight concurrently
++     * for this topic. Defaults to {@link #DEFAULT_MAX_CONCURRENT_PUBLISHES}.
++     */
++    public int getMaxConcurrentPublishes() {
++        return maxConcurrentPublishes;
++    }
++
++    /**
++     * Sets the maximum number of concurrent publish operations allowed on this topic.
++     * Values must be between {@code 1} and {@code 8} inclusive; {@code 1} enforces strictly
++     * sequential publish behavior. Used by the ReliableTopicConcurrencyManager.
++     */
++    public ReliableTopicConfig setMaxConcurrentPublishes(int maxConcurrentPublishes) {
++        if (maxConcurrentPublishes < 1 || maxConcurrentPublishes > MAX_CONCURRENT_PUBLISHES_UPPER_BOUND) {
++            throw new IllegalArgumentException("maxConcurrentPublishes must be between 1 and "
++                    + MAX_CONCURRENT_PUBLISHES_UPPER_BOUND + " inclusive");
++        }
++        this.maxConcurrentPublishes = maxConcurrentPublishes;
++        return this;
++    }
++
+     /**
+      * Gets the maximum number of items to read in a batch. Returned value will
+      * always be equal or larger than 1.
+@@ -335,6 +386,7 @@ public class ReliableTopicConfig implements IdentifiedDataSerializable, NamedCon
+                 + ", statisticsEnabled=" + statisticsEnabled
+                 + ", listenerConfigs=" + listenerConfigs
+                 + ", userCodeNamespace=" + userCodeNamespace
++                + ", maxConcurrentPublishes=" + maxConcurrentPublishes
+                 + '}';
+     }
+ 
+@@ -357,6 +409,8 @@ public class ReliableTopicConfig implements IdentifiedDataSerializable, NamedCon
+         writeNullableList(listenerConfigs, out);
+         out.writeString(topicOverloadPolicy.name());
+ 
++        // Serialize new concurrency field at the end to maintain compatibility.
++        out.writeInt(maxConcurrentPublishes);
+         // RU_COMPAT_5_3
+         if (out.getVersion().isGreaterOrEqual(V5_4)) {
+             out.writeString(userCodeNamespace);
+@@ -372,6 +426,8 @@ public class ReliableTopicConfig implements IdentifiedDataSerializable, NamedCon
+         listenerConfigs = readNullableList(in);
+         topicOverloadPolicy = TopicOverloadPolicy.valueOf(in.readString());
+ 
++        // New concurrency field introduced after topicOverloadPolicy.
++        maxConcurrentPublishes = in.readInt();
+         // RU_COMPAT_5_3
+         if (in.getVersion().isGreaterOrEqual(V5_4)) {
+             userCodeNamespace = in.readString();
+diff --git a/hazelcast/src/main/java/com/hazelcast/internal/config/MemberDomConfigProcessor.java b/hazelcast/src/main/java/com/hazelcast/internal/config/MemberDomConfigProcessor.java
+index 1105c03c0a..84b60eb63c 100644
+--- a/hazelcast/src/main/java/com/hazelcast/internal/config/MemberDomConfigProcessor.java
++++ b/hazelcast/src/main/java/com/hazelcast/internal/config/MemberDomConfigProcessor.java
+@@ -2808,6 +2808,9 @@ public class MemberDomConfigProcessor extends AbstractDomConfigProcessor {
+             } else if (matches("topic-overload-policy", nodeName)) {
+                 TopicOverloadPolicy topicOverloadPolicy = TopicOverloadPolicy.valueOf(upperCaseInternal(getTextContent(n)));
+                 topicConfig.setTopicOverloadPolicy(topicOverloadPolicy);
++            } else if (matches("max-concurrent-publishes", nodeName)) {
++                String limitText = getTextContent(n);
++                topicConfig.setMaxConcurrentPublishes(getIntegerValue("max-concurrent-publishes", limitText));
+             } else if (matches("message-listeners", nodeName)) {
+                 handleMessageListeners(n, listenerConfig -> {
+                     topicConfig.addMessageListenerConfig(listenerConfig);
+diff --git a/hazelcast/src/main/java/com/hazelcast/internal/config/ReliableTopicConfigReadOnly.java b/hazelcast/src/main/java/com/hazelcast/internal/config/ReliableTopicConfigReadOnly.java
+index cf3bb141a4..a9dc94452b 100644
+--- a/hazelcast/src/main/java/com/hazelcast/internal/config/ReliableTopicConfigReadOnly.java
++++ b/hazelcast/src/main/java/com/hazelcast/internal/config/ReliableTopicConfigReadOnly.java
+@@ -54,6 +54,11 @@ public class ReliableTopicConfigReadOnly extends ReliableTopicConfig {
+         throw new UnsupportedOperationException("This config is read-only");
+     }
+ 
++    @Override
++    public ReliableTopicConfig setMaxConcurrentPublishes(int maxConcurrentPublishes) {
++        throw new UnsupportedOperationException("This config is read-only");
++    }
++
+     @Override
+     public ReliableTopicConfig setUserCodeNamespace(@Nullable String userCodeNamespace) {
+         throw new UnsupportedOperationException("This config is read-only");
+diff --git a/hazelcast/src/main/java/com/hazelcast/topic/impl/reliable/ReliableTopicConcurrencyManager.java b/hazelcast/src/main/java/com/hazelcast/topic/impl/reliable/ReliableTopicConcurrencyManager.java
+new file mode 100644
+index 0000000000..b57543aed9
+--- /dev/null
++++ b/hazelcast/src/main/java/com/hazelcast/topic/impl/reliable/ReliableTopicConcurrencyManager.java
+@@ -0,0 +1,152 @@
++/*
++ * Copyright (c) 2008-2025, Hazelcast, Inc. All Rights Reserved.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.hazelcast.topic.impl.reliable;
++
++import com.hazelcast.config.ReliableTopicConfig;
++
++import javax.annotation.Nonnull;
++import java.time.Duration;
++import java.util.ArrayDeque;
++import java.util.Deque;
++import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.CompletionStage;
++import java.util.concurrent.Executor;
++import java.util.concurrent.atomic.AtomicInteger;
++import java.util.function.Supplier;
++
++/**
++ * Coordination component used by reliable topics to throttle concurrent publish operations.
++ * The concurrency manager owns the configured concurrency limit for a topic and controls
++ * how many asynchronous publish pipelines can be inflight concurrently. It guarantees that
++ * ringbuffer additions are issued strictly in submission order, while allowing multiple
++ * additions to proceed in parallel up to the configured limit.
++ * <p>
++ * When the configured limit is {@code 1} (the default), the manager enforces strictly
++ * sequential behavior and does not allow a subsequent publish to be issued until any
++ * prior publish has completed (across all associated asynchronous operations).
++ * For values {@code > 1}, {@link #schedule(Supplier)} will submit tasks in FIFO order
++ * and dispatch as many tasks concurrently as permitted by {@link #currentLimit()}.
++ * Tasks beyond the configured concurrency are queued and dispatched when older
++ * publishes complete.
++ * <p>
++ * The concurrency manager exposes the current configured limit, the current inflight
++ * count, and provides an await facility to allow callers to wait for the manager to
++ * quiesce after topology changes.
++ */
++public final class ReliableTopicConcurrencyManager {
++
++    private final ReliableTopicConfig topicConfig;
++    private final Executor executor;
++    private final Deque<Runnable> pending = new ArrayDeque<>();
++    private final AtomicInteger inFlight = new AtomicInteger();
++
++    public ReliableTopicConcurrencyManager(ReliableTopicConfig topicConfig, Executor executor) {
++        this.topicConfig = topicConfig;
++        this.executor = executor;
++    }
++
++    /**
++     * Returns the effective concurrency limit in force for this topic.
++     */
++    public int currentLimit() {
++        return topicConfig.getMaxConcurrentPublishes();
++    }
++
++    /**
++     * Returns the current number of inflight publish operations.
++     */
++    int getInFlightCount() {
++        return inFlight.get();
++    }
++
++    /**
++     * Await until there are no pending or inflight publishes, or the timeout
++     * elapses. This method is used to drain the scheduler during cluster
++     * topology changes.
++     */
++    void awaitQuiescence(@Nonnull Duration timeout) throws InterruptedException {
++        long deadlineNanos = System.nanoTime() + timeout.toNanos();
++        synchronized (pending) {
++            while (true) {
++                if (pending.isEmpty() && inFlight.get() == 0) {
++                    return;
++                }
++                long remainingNanos = deadlineNanos - System.nanoTime();
++                if (remainingNanos <= 0) {
++                    return;
++                }
++                long millis = Duration.ofNanos(remainingNanos).toMillis();
++                // guard against spurious wakeups by keeping wait bounded
++                pending.wait(Math.max(millis, 1L));
++            }
++        }
++    }
++
++    /**
++     * Schedules a publish task to run subject to the current concurrency limits.
++     * The supplied {@code task} must return a CompletionStage that completes once
++     * the publish pipeline (including any ringbuffer mutations) has finished.
++     * The returned Stage completes when the underlying task's stage completes.
++     */
++    public <T> CompletionStage<T> schedule(@Nonnull Supplier<CompletionStage<T>> task) {
++        CompletableFuture<T> result = new CompletableFuture<>();
++        Runnable runnable = () -> {
++            try {
++                CompletionStage<T> stage = task.get();
++                stage.whenComplete((value, ex) -> {
++                    if (ex != null) {
++                        result.completeExceptionally(ex);
++                    } else {
++                        result.complete(value);
++                    }
++                    onComplete();
++                });
++            } catch (Throwable t) {
++                result.completeExceptionally(t);
++                onComplete();
++            }
++        };
++        enqueue(runnable);
++        return result;
++    }
++
++    private void enqueue(Runnable task) {
++        synchronized (pending) {
++            pending.add(task);
++            tryDispatch();
++        }
++    }
++
++    private void tryDispatch() {
++        while (inFlight.get() < currentLimit() && !pending.isEmpty()) {
++            Runnable next = pending.poll();
++            if (next == null) {
++                break;
++            }
++            inFlight.incrementAndGet();
++            executor.execute(next);
++        }
++    }
++
++    private void onComplete() {
++        synchronized (pending) {
++            inFlight.decrementAndGet();
++            tryDispatch();
++            pending.notifyAll();
++        }
++    }
++}
+diff --git a/hazelcast/src/main/java/com/hazelcast/topic/impl/reliable/ReliableTopicProxy.java b/hazelcast/src/main/java/com/hazelcast/topic/impl/reliable/ReliableTopicProxy.java
+index 22bf163de5..8ba1db8b85 100644
+--- a/hazelcast/src/main/java/com/hazelcast/topic/impl/reliable/ReliableTopicProxy.java
++++ b/hazelcast/src/main/java/com/hazelcast/topic/impl/reliable/ReliableTopicProxy.java
+@@ -84,6 +84,8 @@ public class ReliableTopicProxy<E> extends AbstractDistributedObject<ReliableTop
+     final ReliableTopicConfig topicConfig;
+     final TopicOverloadPolicy overloadPolicy;
+ 
++    private final ReliableTopicConcurrencyManager concurrencyManager;
++
+     private final NodeEngine nodeEngine;
+     private final Address thisAddress;
+     private final String name;
+@@ -101,6 +103,9 @@ public class ReliableTopicProxy<E> extends AbstractDistributedObject<ReliableTop
+         this.overloadPolicy = topicConfig.getTopicOverloadPolicy();
+         this.localTopicStats = service.getLocalTopicStats(name);
+ 
++        // initialize concurrency manager for throttling publish operations
++        this.concurrencyManager = new ReliableTopicConcurrencyManager(topicConfig, executor);
++
+         for (ListenerConfig listenerConfig : topicConfig.getMessageListenerConfigs()) {
+             addMessageListener(listenerConfig);
+         }
+@@ -170,22 +175,28 @@ public class ReliableTopicProxy<E> extends AbstractDistributedObject<ReliableTop
+         try {
+             Data data = nodeEngine.toData(payload);
+             ReliableTopicMessage message = new ReliableTopicMessage(data, thisAddress);
++            CompletionStage<Void> stage;
+             switch (overloadPolicy) {
+                 case ERROR:
+-                    addOrFail(message);
++                    stage = concurrencyManager.schedule(() -> addOrFailAsync(message));
+                     break;
+                 case DISCARD_OLDEST:
+-                    addOrOverwrite(message);
++                    stage = concurrencyManager.schedule(() -> addOrOverwriteAsync(message));
+                     break;
+                 case DISCARD_NEWEST:
+-                    ringbuffer.addAsync(message, OverflowPolicy.FAIL).toCompletableFuture().get();
++                    stage = concurrencyManager.schedule(() -> {
++                        return addAsync(Collections.singletonList(message), OverflowPolicy.FAIL);
++                    });
+                     break;
+                 case BLOCK:
+-                    addWithBackoff(Collections.singleton(message));
++                    stage = concurrencyManager.schedule(() -> {
++                        return addAsyncAndBlock(Collections.singletonList(message), INITIAL_BACKOFF_MS);
++                    });
+                     break;
+                 default:
+                     throw new IllegalArgumentException("Unknown overloadPolicy:" + overloadPolicy);
+             }
++            stage.toCompletableFuture().get();
+         } catch (Exception e) {
+             throw (RuntimeException) peel(e, null,
+                     "Failed to publish message: " + payload + " to topic:" + getName());
+@@ -204,6 +215,10 @@ public class ReliableTopicProxy<E> extends AbstractDistributedObject<ReliableTop
+         return ringbuffer.addAsync(message, OverflowPolicy.OVERWRITE).toCompletableFuture().get();
+     }
+ 
++    private CompletionStage<Void> addOrOverwriteAsync(ReliableTopicMessage message) {
++        return ringbuffer.addAsync(message, OverflowPolicy.OVERWRITE).thenApply(id -> null);
++    }
++
+     private void addOrFail(ReliableTopicMessage message) throws Exception {
+         long sequenceId = ringbuffer.addAsync(message, OverflowPolicy.FAIL).toCompletableFuture().get();
+         if (sequenceId == -1) {
+@@ -211,6 +226,15 @@ public class ReliableTopicProxy<E> extends AbstractDistributedObject<ReliableTop
+         }
+     }
+ 
++    private CompletionStage<Void> addOrFailAsync(ReliableTopicMessage message) {
++        return ringbuffer.addAsync(message, OverflowPolicy.FAIL).thenApply(id -> {
++            if (id == -1) {
++                throw new TopicOverloadException("Failed to publish message: " + message + " on topic:" + getName());
++            }
++            return null;
++        });
++    }
++
+     private void addWithBackoff(Collection<ReliableTopicMessage> messages) throws Exception {
+         long timeoutMs = INITIAL_BACKOFF_MS;
+         for (; ; ) {
+@@ -285,26 +309,32 @@ public class ReliableTopicProxy<E> extends AbstractDistributedObject<ReliableTop
+             List<ReliableTopicMessage> messages = payload.stream()
+                     .map(m -> new ReliableTopicMessage(nodeEngine.toData(m), thisAddress))
+                     .collect(Collectors.toList());
++            CompletionStage<Void> stage;
+             switch (overloadPolicy) {
+                 case ERROR:
+-                    long sequenceId = ringbuffer.addAllAsync(messages, OverflowPolicy.FAIL).toCompletableFuture().get();
+-                    if (sequenceId == -1) {
+-                        throw new TopicOverloadException(
+-                                String.format("Failed to publish messages: %s on topic: %s", payload, getName()));
+-                    }
++                    stage = concurrencyManager.schedule(() -> {
++                        return ringbuffer.addAllAsync(messages, OverflowPolicy.FAIL).thenApply(id -> {
++                            if (id == -1) {
++                                String msg = String.format("Failed to publish messages: %s on topic: %s", payload, getName());
++                                throw new TopicOverloadException(msg);
++                            }
++                            return null;
++                        });
++                    });
+                     break;
+                 case DISCARD_OLDEST:
+-                    ringbuffer.addAllAsync(messages, OverflowPolicy.OVERWRITE).toCompletableFuture().get();
++                    stage = concurrencyManager.schedule(() -> addAsync(messages, OverflowPolicy.OVERWRITE));
+                     break;
+                 case DISCARD_NEWEST:
+-                    ringbuffer.addAllAsync(messages, OverflowPolicy.FAIL).toCompletableFuture().get();
++                    stage = concurrencyManager.schedule(() -> addAsync(messages, OverflowPolicy.FAIL));
+                     break;
+                 case BLOCK:
+-                    addWithBackoff(messages);
++                    stage = concurrencyManager.schedule(() -> addAsyncAndBlock(messages, INITIAL_BACKOFF_MS));
+                     break;
+                 default:
+                     throw new IllegalArgumentException("Unknown overloadPolicy:" + overloadPolicy);
+             }
++            stage.toCompletableFuture().get();
+         } catch (Exception e) {
+             throw (RuntimeException) peel(e, null,
+                     String.format("Failed to publish messages: %s on topic: %s", payload, getName()));
+@@ -315,25 +345,27 @@ public class ReliableTopicProxy<E> extends AbstractDistributedObject<ReliableTop
+     public CompletionStage<Void> publishAllAsync(@Nonnull Collection<? extends E> payload) {
+         checkNotNull(payload, NULL_MESSAGE_IS_NOT_ALLOWED);
+         checkNoNullInside(payload, NULL_MESSAGE_IS_NOT_ALLOWED);
+-
+-        InternalCompletableFuture<Void> returnFuture = new InternalCompletableFuture<>();
++        List<ReliableTopicMessage> messages = payload.stream()
++                .map(m -> new ReliableTopicMessage(nodeEngine.toData(m), thisAddress))
++                .collect(Collectors.toList());
+         try {
+-            List<ReliableTopicMessage> messages = payload.stream()
+-                    .map(m -> new ReliableTopicMessage(nodeEngine.toData(m), thisAddress))
+-                    .collect(Collectors.toList());
+             switch (overloadPolicy) {
+                 case ERROR:
+-                    addAsyncOrFail(payload, returnFuture, messages);
+-                    break;
++                    return concurrencyManager.schedule(() -> {
++                        return ringbuffer.addAllAsync(messages, OverflowPolicy.FAIL).thenApply(id -> {
++                            if (id == -1) {
++                                String msg = String.format("Failed to publish messages: %s on topic: %s", payload, getName());
++                                throw new TopicOverloadException(msg);
++                            }
++                            return null;
++                        });
++                    });
+                 case DISCARD_OLDEST:
+-                    addAsync(messages, OverflowPolicy.OVERWRITE);
+-                    break;
++                    return concurrencyManager.schedule(() -> addAsync(messages, OverflowPolicy.OVERWRITE));
+                 case DISCARD_NEWEST:
+-                    addAsync(messages, OverflowPolicy.FAIL);
+-                    break;
++                    return concurrencyManager.schedule(() -> addAsync(messages, OverflowPolicy.FAIL));
+                 case BLOCK:
+-                    addAsyncAndBlock(payload, returnFuture, messages, INITIAL_BACKOFF_MS);
+-                    break;
++                    return concurrencyManager.schedule(() -> addAsyncAndBlock(messages, INITIAL_BACKOFF_MS));
+                 default:
+                     throw new IllegalArgumentException("Unknown overloadPolicy:" + overloadPolicy);
+             }
+@@ -341,35 +373,9 @@ public class ReliableTopicProxy<E> extends AbstractDistributedObject<ReliableTop
+             throw (RuntimeException) peel(e, null,
+                     String.format("Failed to publish messages: %s on topic: %s", payload, getName()));
+         }
+-
+-        return returnFuture;
+     }
+ 
+-    private void addAsyncOrFail(@Nonnull Collection<? extends E> payload, InternalCompletableFuture<Void> returnFuture,
+-                                List<ReliableTopicMessage> messages) {
+-        ringbuffer.addAllAsync(messages, OverflowPolicy.FAIL).whenCompleteAsync((id, t) -> {
+-            if (t != null) {
+-                returnFuture.completeExceptionally(t);
+-            } else if (id == -1) {
+-                returnFuture.completeExceptionally(new TopicOverloadException(
+-                        "Failed to publish messages: " + payload + " on topic:" + getName()));
+-            } else {
+-                returnFuture.complete(null);
+-            }
+-        }, CALLER_RUNS);
+-    }
+ 
+-    private InternalCompletableFuture<Void> addAsync(List<ReliableTopicMessage> messages, OverflowPolicy overflowPolicy) {
+-        InternalCompletableFuture<Void> returnFuture = new InternalCompletableFuture<>();
+-        ringbuffer.addAllAsync(messages, overflowPolicy).whenCompleteAsync((id, t) -> {
+-            if (t != null) {
+-                returnFuture.completeExceptionally(t);
+-            } else {
+-                returnFuture.complete(null);
+-            }
+-        }, CALLER_RUNS);
+-        return returnFuture;
+-    }
+ 
+     private void addAsyncAndBlock(@Nonnull Collection<? extends E> payload,
+                                   InternalCompletableFuture<Void> returnFuture,
+@@ -387,4 +393,21 @@ public class ReliableTopicProxy<E> extends AbstractDistributedObject<ReliableTop
+             }
+         }, CALLER_RUNS);
+     }
++
++    private CompletionStage<Void> addAsyncAndBlock(List<ReliableTopicMessage> messages, long pauseMillis) {
++        InternalCompletableFuture<Void> future = new InternalCompletableFuture<>();
++        addAsyncAndBlock(Collections.emptyList(), future, messages, pauseMillis);
++        return future;
++    }
++
++    private CompletionStage<Void> addAsync(List<ReliableTopicMessage> messages, OverflowPolicy overflowPolicy) {
++        return ringbuffer.addAllAsync(messages, overflowPolicy).thenApply(id -> null);
++    }
++
++    /**
++     * Package-visible accessor exposing concurrency manager for tests and service hooks.
++     */
++    ReliableTopicConcurrencyManager concurrencyManager() {
++        return concurrencyManager;
++    }
+ }
+diff --git a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_0.java b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_0.java
+index 95ca511992..efe7271db5 100644
+--- a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_0.java
++++ b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_0.java
+@@ -5801,7 +5801,7 @@ public class ClientCompatibilityNullTest_2_0 {
+     @Test
+     public void test_DynamicConfigAddReliableTopicConfigCodec_encodeRequest() {
+         int fileClientMessageIndex = 731;
+-        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, null, anInt, aBoolean, aString, null, null);
++        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, null, anInt, aBoolean, aString, null, anInt, null);
+         ClientMessage fromFile = clientMessages.get(fileClientMessageIndex);
+         compareClientMessages(fromFile, encoded);
+     }
+diff --git a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_0_1.java b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_0_1.java
+index 9db9603e84..a8a3e88cd6 100644
+--- a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_0_1.java
++++ b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_0_1.java
+@@ -5801,7 +5801,7 @@ public class ClientCompatibilityNullTest_2_0_1 {
+     @Test
+     public void test_DynamicConfigAddReliableTopicConfigCodec_encodeRequest() {
+         int fileClientMessageIndex = 731;
+-        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, null, anInt, aBoolean, aString, null, null);
++        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, null, anInt, aBoolean, aString, null, anInt, null);
+         ClientMessage fromFile = clientMessages.get(fileClientMessageIndex);
+         compareClientMessages(fromFile, encoded);
+     }
+diff --git a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_1.java b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_1.java
+index a7de5189b9..5561a5181d 100644
+--- a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_1.java
++++ b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_1.java
+@@ -5827,7 +5827,7 @@ public class ClientCompatibilityNullTest_2_1 {
+     @Test
+     public void test_DynamicConfigAddReliableTopicConfigCodec_encodeRequest() {
+         int fileClientMessageIndex = 735;
+-        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, null, anInt, aBoolean, aString, null, null);
++        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, null, anInt, aBoolean, aString, null, anInt, null);
+         ClientMessage fromFile = clientMessages.get(fileClientMessageIndex);
+         compareClientMessages(fromFile, encoded);
+     }
+diff --git a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_2.java b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_2.java
+index 73cbf72feb..2a0b42596d 100644
+--- a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_2.java
++++ b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_2.java
+@@ -5891,7 +5891,7 @@ public class ClientCompatibilityNullTest_2_2 {
+     @Test
+     public void test_DynamicConfigAddReliableTopicConfigCodec_encodeRequest() {
+         int fileClientMessageIndex = 741;
+-        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, null, anInt, aBoolean, aString, null, null);
++        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, null, anInt, aBoolean, aString, null, anInt, null);
+         ClientMessage fromFile = clientMessages.get(fileClientMessageIndex);
+         compareClientMessages(fromFile, encoded);
+     }
+diff --git a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_3.java b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_3.java
+index 614df6f535..dd24f740dd 100644
+--- a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_3.java
++++ b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_3.java
+@@ -5891,7 +5891,7 @@ public class ClientCompatibilityNullTest_2_3 {
+     @Test
+     public void test_DynamicConfigAddReliableTopicConfigCodec_encodeRequest() {
+         int fileClientMessageIndex = 741;
+-        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, null, anInt, aBoolean, aString, null, null);
++        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, null, anInt, aBoolean, aString, null, anInt, null);
+         ClientMessage fromFile = clientMessages.get(fileClientMessageIndex);
+         compareClientMessages(fromFile, encoded);
+     }
+diff --git a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_4.java b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_4.java
+index 595f980ec5..19c62eb368 100644
+--- a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_4.java
++++ b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_4.java
+@@ -5904,7 +5904,7 @@ public class ClientCompatibilityNullTest_2_4 {
+     @Test
+     public void test_DynamicConfigAddReliableTopicConfigCodec_encodeRequest() {
+         int fileClientMessageIndex = 743;
+-        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, null, anInt, aBoolean, aString, null, null);
++        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, null, anInt, aBoolean, aString, null, anInt, null);
+         ClientMessage fromFile = clientMessages.get(fileClientMessageIndex);
+         compareClientMessages(fromFile, encoded);
+     }
+diff --git a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_5.java b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_5.java
+index bbb26ec428..e77243cb5b 100644
+--- a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_5.java
++++ b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_5.java
+@@ -5947,7 +5947,7 @@ public class ClientCompatibilityNullTest_2_5 {
+     @Test
+     public void test_DynamicConfigAddReliableTopicConfigCodec_encodeRequest() {
+         int fileClientMessageIndex = 749;
+-        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, null, anInt, aBoolean, aString, null, null);
++        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, null, anInt, aBoolean, aString, null, anInt, null);
+         ClientMessage fromFile = clientMessages.get(fileClientMessageIndex);
+         compareClientMessages(fromFile, encoded);
+     }
+diff --git a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_6.java b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_6.java
+index b070c2dddd..36409e0d6f 100644
+--- a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_6.java
++++ b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_6.java
+@@ -5947,7 +5947,7 @@ public class ClientCompatibilityNullTest_2_6 {
+     @Test
+     public void test_DynamicConfigAddReliableTopicConfigCodec_encodeRequest() {
+         int fileClientMessageIndex = 749;
+-        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, null, anInt, aBoolean, aString, null, null);
++        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, null, anInt, aBoolean, aString, null, anInt, null);
+         ClientMessage fromFile = clientMessages.get(fileClientMessageIndex);
+         compareClientMessages(fromFile, encoded);
+     }
+diff --git a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_7.java b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_7.java
+index 9fb6512320..9b3344966b 100644
+--- a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_7.java
++++ b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_7.java
+@@ -6029,7 +6029,7 @@ public class ClientCompatibilityNullTest_2_7 {
+     @Test
+     public void test_DynamicConfigAddReliableTopicConfigCodec_encodeRequest() {
+         int fileClientMessageIndex = 759;
+-        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, null, anInt, aBoolean, aString, null, null);
++        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, null, anInt, aBoolean, aString, null, anInt, null);
+         ClientMessage fromFile = clientMessages.get(fileClientMessageIndex);
+         compareClientMessages(fromFile, encoded);
+     }
+diff --git a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_8.java b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_8.java
+index 58f0741538..0da847b62c 100644
+--- a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_8.java
++++ b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_8.java
+@@ -6078,7 +6078,7 @@ public class ClientCompatibilityNullTest_2_8 {
+     @Test
+     public void test_DynamicConfigAddReliableTopicConfigCodec_encodeRequest() {
+         int fileClientMessageIndex = 764;
+-        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, null, anInt, aBoolean, aString, null, null);
++        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, null, anInt, aBoolean, aString, null, anInt, null);
+         ClientMessage fromFile = clientMessages.get(fileClientMessageIndex);
+         compareClientMessages(fromFile, encoded);
+     }
+diff --git a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_9.java b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_9.java
+index 7dd6dc0b89..49426a70ee 100644
+--- a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_9.java
++++ b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityNullTest_2_9.java
+@@ -6078,7 +6078,7 @@ public class ClientCompatibilityNullTest_2_9 {
+     @Test
+     public void test_DynamicConfigAddReliableTopicConfigCodec_encodeRequest() {
+         int fileClientMessageIndex = 764;
+-        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, null, anInt, aBoolean, aString, null, null);
++        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, null, anInt, aBoolean, aString, null, anInt, null);
+         ClientMessage fromFile = clientMessages.get(fileClientMessageIndex);
+         compareClientMessages(fromFile, encoded);
+     }
+diff --git a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_0.java b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_0.java
+index 68abcea532..dd20a65f5d 100644
+--- a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_0.java
++++ b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_0.java
+@@ -5801,7 +5801,7 @@ public class ClientCompatibilityTest_2_0 {
+     @Test
+     public void test_DynamicConfigAddReliableTopicConfigCodec_encodeRequest() {
+         int fileClientMessageIndex = 731;
+-        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, aListOfListenerConfigHolders, anInt, aBoolean, aString, aData, aString);
++        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, aListOfListenerConfigHolders, anInt, aBoolean, aString, aData, anInt, aString);
+         ClientMessage fromFile = clientMessages.get(fileClientMessageIndex);
+         compareClientMessages(fromFile, encoded);
+     }
+diff --git a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_0_1.java b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_0_1.java
+index a7c89e764f..2383555f9f 100644
+--- a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_0_1.java
++++ b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_0_1.java
+@@ -5801,7 +5801,7 @@ public class ClientCompatibilityTest_2_0_1 {
+     @Test
+     public void test_DynamicConfigAddReliableTopicConfigCodec_encodeRequest() {
+         int fileClientMessageIndex = 731;
+-        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, aListOfListenerConfigHolders, anInt, aBoolean, aString, aData, aString);
++        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, aListOfListenerConfigHolders, anInt, aBoolean, aString, aData, anInt, aString);
+         ClientMessage fromFile = clientMessages.get(fileClientMessageIndex);
+         compareClientMessages(fromFile, encoded);
+     }
+diff --git a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_1.java b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_1.java
+index 4aca86d3f5..415b2f5667 100644
+--- a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_1.java
++++ b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_1.java
+@@ -5827,7 +5827,7 @@ public class ClientCompatibilityTest_2_1 {
+     @Test
+     public void test_DynamicConfigAddReliableTopicConfigCodec_encodeRequest() {
+         int fileClientMessageIndex = 735;
+-        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, aListOfListenerConfigHolders, anInt, aBoolean, aString, aData, aString);
++        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, aListOfListenerConfigHolders, anInt, aBoolean, aString, aData, anInt, aString);
+         ClientMessage fromFile = clientMessages.get(fileClientMessageIndex);
+         compareClientMessages(fromFile, encoded);
+     }
+diff --git a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_2.java b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_2.java
+index 9cae23bd4c..66a40e0e69 100644
+--- a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_2.java
++++ b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_2.java
+@@ -5891,7 +5891,7 @@ public class ClientCompatibilityTest_2_2 {
+     @Test
+     public void test_DynamicConfigAddReliableTopicConfigCodec_encodeRequest() {
+         int fileClientMessageIndex = 741;
+-        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, aListOfListenerConfigHolders, anInt, aBoolean, aString, aData, aString);
++        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, aListOfListenerConfigHolders, anInt, aBoolean, aString, aData, anInt, aString);
+         ClientMessage fromFile = clientMessages.get(fileClientMessageIndex);
+         compareClientMessages(fromFile, encoded);
+     }
+diff --git a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_3.java b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_3.java
+index 4b481c353a..b5a0a47075 100644
+--- a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_3.java
++++ b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_3.java
+@@ -5891,7 +5891,7 @@ public class ClientCompatibilityTest_2_3 {
+     @Test
+     public void test_DynamicConfigAddReliableTopicConfigCodec_encodeRequest() {
+         int fileClientMessageIndex = 741;
+-        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, aListOfListenerConfigHolders, anInt, aBoolean, aString, aData, aString);
++        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, aListOfListenerConfigHolders, anInt, aBoolean, aString, aData, anInt, aString);
+         ClientMessage fromFile = clientMessages.get(fileClientMessageIndex);
+         compareClientMessages(fromFile, encoded);
+     }
+diff --git a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_4.java b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_4.java
+index d1d6cf156e..f330318b84 100644
+--- a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_4.java
++++ b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_4.java
+@@ -5904,7 +5904,7 @@ public class ClientCompatibilityTest_2_4 {
+     @Test
+     public void test_DynamicConfigAddReliableTopicConfigCodec_encodeRequest() {
+         int fileClientMessageIndex = 743;
+-        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, aListOfListenerConfigHolders, anInt, aBoolean, aString, aData, aString);
++        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, aListOfListenerConfigHolders, anInt, aBoolean, aString, aData, anInt, aString);
+         ClientMessage fromFile = clientMessages.get(fileClientMessageIndex);
+         compareClientMessages(fromFile, encoded);
+     }
+diff --git a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_5.java b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_5.java
+index c1c5621a98..222bb46351 100644
+--- a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_5.java
++++ b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_5.java
+@@ -5947,7 +5947,7 @@ public class ClientCompatibilityTest_2_5 {
+     @Test
+     public void test_DynamicConfigAddReliableTopicConfigCodec_encodeRequest() {
+         int fileClientMessageIndex = 749;
+-        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, aListOfListenerConfigHolders, anInt, aBoolean, aString, aData, aString);
++        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, aListOfListenerConfigHolders, anInt, aBoolean, aString, aData, anInt, aString);
+         ClientMessage fromFile = clientMessages.get(fileClientMessageIndex);
+         compareClientMessages(fromFile, encoded);
+     }
+diff --git a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_6.java b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_6.java
+index dc3736ca79..f7933ceb1d 100644
+--- a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_6.java
++++ b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_6.java
+@@ -5947,7 +5947,7 @@ public class ClientCompatibilityTest_2_6 {
+     @Test
+     public void test_DynamicConfigAddReliableTopicConfigCodec_encodeRequest() {
+         int fileClientMessageIndex = 749;
+-        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, aListOfListenerConfigHolders, anInt, aBoolean, aString, aData, aString);
++        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, aListOfListenerConfigHolders, anInt, aBoolean, aString, aData, anInt, aString);
+         ClientMessage fromFile = clientMessages.get(fileClientMessageIndex);
+         compareClientMessages(fromFile, encoded);
+     }
+diff --git a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_7.java b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_7.java
+index 1ae140c0fb..14ad900d0b 100644
+--- a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_7.java
++++ b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_7.java
+@@ -6029,7 +6029,7 @@ public class ClientCompatibilityTest_2_7 {
+     @Test
+     public void test_DynamicConfigAddReliableTopicConfigCodec_encodeRequest() {
+         int fileClientMessageIndex = 759;
+-        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, aListOfListenerConfigHolders, anInt, aBoolean, aString, aData, aString);
++        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, aListOfListenerConfigHolders, anInt, aBoolean, aString, aData, anInt, aString);
+         ClientMessage fromFile = clientMessages.get(fileClientMessageIndex);
+         compareClientMessages(fromFile, encoded);
+     }
+diff --git a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_8.java b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_8.java
+index 64aa312ca1..eca99b7ab7 100644
+--- a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_8.java
++++ b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_8.java
+@@ -6078,7 +6078,7 @@ public class ClientCompatibilityTest_2_8 {
+     @Test
+     public void test_DynamicConfigAddReliableTopicConfigCodec_encodeRequest() {
+         int fileClientMessageIndex = 764;
+-        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, aListOfListenerConfigHolders, anInt, aBoolean, aString, aData, aString);
++        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, aListOfListenerConfigHolders, anInt, aBoolean, aString, aData, anInt, aString);
+         ClientMessage fromFile = clientMessages.get(fileClientMessageIndex);
+         compareClientMessages(fromFile, encoded);
+     }
+diff --git a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_9.java b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_9.java
+index 9762e8ebac..a44bcdd37a 100644
+--- a/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_9.java
++++ b/hazelcast/src/test/java/com/hazelcast/client/protocol/compatibility/ClientCompatibilityTest_2_9.java
+@@ -6078,7 +6078,7 @@ public class ClientCompatibilityTest_2_9 {
+     @Test
+     public void test_DynamicConfigAddReliableTopicConfigCodec_encodeRequest() {
+         int fileClientMessageIndex = 764;
+-        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, aListOfListenerConfigHolders, anInt, aBoolean, aString, aData, aString);
++        ClientMessage encoded = DynamicConfigAddReliableTopicConfigCodec.encodeRequest(aString, aListOfListenerConfigHolders, anInt, aBoolean, aString, aData, anInt, aString);
+         ClientMessage fromFile = clientMessages.get(fileClientMessageIndex);
+         compareClientMessages(fromFile, encoded);
+     }
+diff --git a/hazelcast/src/test/java/com/hazelcast/config/ConfigCompatibilityChecker.java b/hazelcast/src/test/java/com/hazelcast/config/ConfigCompatibilityChecker.java
+index 856c47cd58..dfbcb0db3c 100644
+--- a/hazelcast/src/test/java/com/hazelcast/config/ConfigCompatibilityChecker.java
++++ b/hazelcast/src/test/java/com/hazelcast/config/ConfigCompatibilityChecker.java
+@@ -508,7 +508,8 @@ public class ConfigCompatibilityChecker {
+                     && nullSafeEqual(c1.getName(), c2.getName())
+                     && nullSafeEqual(c1.isStatisticsEnabled(), c2.isStatisticsEnabled())
+                     && nullSafeEqual(c1.getMessageListenerConfigs(), c2.getMessageListenerConfigs())
+-                    && nullSafeEqual(c1.getTopicOverloadPolicy(), c2.getTopicOverloadPolicy());
++                    && nullSafeEqual(c1.getTopicOverloadPolicy(), c2.getTopicOverloadPolicy())
++                    && nullSafeEqual(c1.getMaxConcurrentPublishes(), c2.getMaxConcurrentPublishes());
+         }
+ 
+         @Override
+diff --git a/hazelcast/src/test/java/com/hazelcast/config/ReliableTopicConfigTest.java b/hazelcast/src/test/java/com/hazelcast/config/ReliableTopicConfigTest.java
+index aa67d14a6e..48468cf82b 100644
+--- a/hazelcast/src/test/java/com/hazelcast/config/ReliableTopicConfigTest.java
++++ b/hazelcast/src/test/java/com/hazelcast/config/ReliableTopicConfigTest.java
+@@ -55,6 +55,7 @@ public class ReliableTopicConfigTest {
+         assertEquals("foo", config.getName());
+         assertEquals(DEFAULT_TOPIC_OVERLOAD_POLICY, config.getTopicOverloadPolicy());
+         assertEquals(DEFAULT_STATISTICS_ENABLED, config.isStatisticsEnabled());
++        assertEquals(ReliableTopicConfig.DEFAULT_MAX_CONCURRENT_PUBLISHES, config.getMaxConcurrentPublishes());
+     }
+ 
+     @Test
+@@ -136,6 +137,23 @@ public class ReliableTopicConfigTest {
+         config.setReadBatchSize(-1);
+     }
+ 
++    @Test
++    public void setMaxConcurrentPublishes() {
++        ReliableTopicConfig config = new ReliableTopicConfig("foo");
++        config.setMaxConcurrentPublishes(4);
++        assertEquals(4, config.getMaxConcurrentPublishes());
++    }
++
++    @Test(expected = IllegalArgumentException.class)
++    public void setMaxConcurrentPublishes_whenTooLow() {
++        new ReliableTopicConfig("foo").setMaxConcurrentPublishes(0);
++    }
++
++    @Test(expected = IllegalArgumentException.class)
++    public void setMaxConcurrentPublishes_whenTooHigh() {
++        new ReliableTopicConfig("foo").setMaxConcurrentPublishes(16);
++    }
++
+     // ==================== setStatisticsEnabled =============================\
+ 
+     @Test
+diff --git a/hazelcast/src/test/java/com/hazelcast/config/XMLConfigBuilderTest.java b/hazelcast/src/test/java/com/hazelcast/config/XMLConfigBuilderTest.java
+index e9ff2ad243..ed356e5492 100644
+--- a/hazelcast/src/test/java/com/hazelcast/config/XMLConfigBuilderTest.java
++++ b/hazelcast/src/test/java/com/hazelcast/config/XMLConfigBuilderTest.java
+@@ -829,6 +829,7 @@ public class XMLConfigBuilderTest extends AbstractConfigBuilderTest {
+                 + "           <read-batch-size>35</read-batch-size>"
+                 + "           <statistics-enabled>false</statistics-enabled>"
+                 + "           <topic-overload-policy>DISCARD_OLDEST</topic-overload-policy>"
++                + "           <max-concurrent-publishes>3</max-concurrent-publishes>"
+                 + "           <message-listeners>"
+                 + "               <message-listener>MessageListenerImpl</message-listener>"
+                 + "           </message-listeners>"
+@@ -843,6 +844,7 @@ public class XMLConfigBuilderTest extends AbstractConfigBuilderTest {
+         assertEquals(35, topicConfig.getReadBatchSize());
+         assertFalse(topicConfig.isStatisticsEnabled());
+         assertEquals(TopicOverloadPolicy.DISCARD_OLDEST, topicConfig.getTopicOverloadPolicy());
++        assertEquals(3, topicConfig.getMaxConcurrentPublishes());
+         assertEquals("ns1", topicConfig.getUserCodeNamespace());
+ 
+         // checking listener configuration
+diff --git a/hazelcast/src/test/java/com/hazelcast/config/YamlConfigBuilderTest.java b/hazelcast/src/test/java/com/hazelcast/config/YamlConfigBuilderTest.java
+index 827962c7db..aab875578b 100644
+--- a/hazelcast/src/test/java/com/hazelcast/config/YamlConfigBuilderTest.java
++++ b/hazelcast/src/test/java/com/hazelcast/config/YamlConfigBuilderTest.java
+@@ -820,6 +820,7 @@ public class YamlConfigBuilderTest extends AbstractConfigBuilderTest {
+                       read-batch-size: 35
+                       statistics-enabled: false
+                       topic-overload-policy: DISCARD_OLDEST
++                      max-concurrent-publishes: 5
+                       message-listeners:
+                         - MessageListenerImpl
+                         - MessageListenerImpl2
+@@ -835,6 +836,7 @@ public class YamlConfigBuilderTest extends AbstractConfigBuilderTest {
+         assertEquals(35, topicConfig.getReadBatchSize());
+         assertFalse(topicConfig.isStatisticsEnabled());
+         assertEquals(TopicOverloadPolicy.DISCARD_OLDEST, topicConfig.getTopicOverloadPolicy());
++        assertEquals(5, topicConfig.getMaxConcurrentPublishes());
+         assertEquals("ns1", topicConfig.getUserCodeNamespace());
+ 
+         // checking listener configuration

@@ -38,7 +38,7 @@ public interface RingbufferStore<T> {
      * @param sequence the sequence ID of the data
      * @param data     the value of the data to store
      * @see com.hazelcast.ringbuffer.Ringbuffer#add(Object)
-     * @see com.hazelcast.ringbuffer.Ringbuffer#addAsync(Object, com.hazelcast.ringbuffer.OverflowPolicy)
+     * @see Ringbuffer#addAsync(Object)
      */
     void store(long sequence, T data);
 

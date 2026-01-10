@@ -64,7 +64,6 @@ import com.hazelcast.jet.impl.pipeline.PipelineImpl;
 import com.hazelcast.jet.impl.pipeline.PipelineImpl.Context;
 import com.hazelcast.jet.impl.util.Util;
 import com.hazelcast.logging.ILogger;
-import com.hazelcast.ringbuffer.OverflowPolicy;
 import com.hazelcast.ringbuffer.Ringbuffer;
 import com.hazelcast.security.SecurityContext;
 import com.hazelcast.spi.exception.RetryableHazelcastException;
@@ -1540,7 +1539,7 @@ public class JobCoordinationService implements DynamicMetricsProvider {
                 String ringbufferName = ObservableImpl.ringbufferName(observable);
                 Ringbuffer<Object> ringbuffer = nodeEngine.getHazelcastInstance().getRingbuffer(ringbufferName);
                 Object completion = error == null ? DoneItem.DONE_ITEM : WrappedThrowable.of(error);
-                ringbuffer.addAsync(completion, OverflowPolicy.OVERWRITE);
+                ringbuffer.addAsync(completion);
             } catch (Exception e) {
                 logger.severe("Failed to complete observable '" + observable + "': " + e, e);
             }

@@ -24,7 +24,7 @@ package com.hazelcast.ringbuffer;
  * Overflowing happens when a time-to-live is set and the oldest item in
  * the ringbuffer (the head) is not old enough to expire.
  *
- * @see Ringbuffer#addAsync(Object, OverflowPolicy)
+ * @see Ringbuffer#addAsync(Object)
  * @see Ringbuffer#addAllAsync(java.util.Collection, OverflowPolicy)
  * @see com.hazelcast.config.RingbufferConfig#setTimeToLiveSeconds(int)
  */

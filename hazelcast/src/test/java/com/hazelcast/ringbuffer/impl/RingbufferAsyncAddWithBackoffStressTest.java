@@ -32,7 +32,6 @@ import org.junit.runner.RunWith;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-import static com.hazelcast.ringbuffer.OverflowPolicy.FAIL;
 import static org.junit.Assert.assertEquals;
 
 @RunWith(HazelcastSerialClassRunner.class)
@@ -122,7 +121,7 @@ public class RingbufferAsyncAddWithBackoffStressTest extends HazelcastTestSuppor
             while (!stop.get()) {
                 long sleepMs = 100;
                 for (; ; ) {
-                    long result = ringbuffer.addAsync(produced, FAIL).toCompletableFuture().get();
+                    long result = ringbuffer.addAsync(produced).toCompletableFuture().get();
                     if (result != -1) {
                         break;
                     }

@@ -132,9 +132,9 @@ public class RingbufferStoreFailureConsistencyTest extends HazelcastTestSupport 
         long seqTwo = seqInit;
         doThrow(new IllegalStateException("Expected test exception")).when(store).store(seqInit + 2, TWO);
 
-        Future<Long> seqOneFuture = ringbufferPrimary.addAsync(ONE, OverflowPolicy.OVERWRITE).toCompletableFuture();
-        Future<Long> seqTwoFuture = ringbufferPrimary.addAsync(TWO, OverflowPolicy.OVERWRITE).toCompletableFuture();
-        Future<Long> seqThreeFuture = ringbufferPrimary.addAsync(THREE, OverflowPolicy.OVERWRITE).toCompletableFuture();
+        Future<Long> seqOneFuture = ringbufferPrimary.addAsync(ONE).toCompletableFuture();
+        Future<Long> seqTwoFuture = ringbufferPrimary.addAsync(TWO).toCompletableFuture();
+        Future<Long> seqThreeFuture = ringbufferPrimary.addAsync(THREE).toCompletableFuture();
 
         long seqOne = seqOneFuture.get();
         try {

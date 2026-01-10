@@ -113,7 +113,7 @@ public class ClientReliableTopicProxy<E> extends ClientProxy implements ITopic<E
                     addOrOverwrite(message);
                     break;
                 case DISCARD_NEWEST:
-                    ringbuffer.addAsync(message, OverflowPolicy.FAIL).toCompletableFuture().get();
+                    ringbuffer.addAsync(message).toCompletableFuture().get();
                     break;
                 case BLOCK:
                     addWithBackoff(Collections.singleton(message));
@@ -135,11 +135,11 @@ public class ClientReliableTopicProxy<E> extends ClientProxy implements ITopic<E
     }
 
     private void addOrOverwrite(ReliableTopicMessage message) throws Exception {
-        ringbuffer.addAsync(message, OverflowPolicy.OVERWRITE).toCompletableFuture().get();
+        ringbuffer.addAsync(message).toCompletableFuture().get();
     }
 
     private void addOrFail(ReliableTopicMessage message) throws Exception {
-        long sequenceId = ringbuffer.addAsync(message, OverflowPolicy.FAIL).toCompletableFuture().get();
+        long sequenceId = ringbuffer.addAsync(message).toCompletableFuture().get();
         if (sequenceId == -1) {
             throw new TopicOverloadException("Failed to publish message: " + message + " on topic:" + name);
         }

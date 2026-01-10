@@ -42,7 +42,6 @@ import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
 
 import static com.hazelcast.config.InMemoryFormat.OBJECT;
-import static com.hazelcast.ringbuffer.OverflowPolicy.FAIL;
 import static com.hazelcast.ringbuffer.OverflowPolicy.OVERWRITE;
 import static com.hazelcast.test.AbstractHazelcastClassRunner.getTestMethodName;
 import static java.lang.Math.max;
@@ -196,17 +195,17 @@ public abstract class RingbufferAbstractTest extends HazelcastTestSupport {
 
     @Test(expected = NullPointerException.class)
     public void addAsync_whenNullItem() {
-        ringbuffer.addAsync(null, FAIL);
+        ringbuffer.addAsync(null);
     }
 
     @Test(expected = NullPointerException.class)
     public void addAsync_whenNullOverflowPolicy() {
-        ringbuffer.addAsync("foo", null);
+        ringbuffer.addAsync("foo");
     }
 
     @Test
     public void addAsync_fail_whenSpace() throws Exception {
-        long sequence = ringbuffer.addAsync("item", FAIL).toCompletableFuture().get();
+        long sequence = ringbuffer.addAsync("item").toCompletableFuture().get();
 
         assertEquals(0, sequence);
         assertEquals(0, ringbuffer.headSequence());
@@ -224,7 +223,7 @@ public abstract class RingbufferAbstractTest extends HazelcastTestSupport {
         long oldHead = ringbuffer.headSequence();
         long oldTail = ringbuffer.tailSequence();
 
-        long result = ringbuffer.addAsync("item", FAIL).toCompletableFuture().get();
+        long result = ringbuffer.addAsync("item").toCompletableFuture().get();
 
         assertEquals(-1, result);
         assertEquals(oldHead, ringbuffer.headSequence());
@@ -238,7 +237,7 @@ public abstract class RingbufferAbstractTest extends HazelcastTestSupport {
 
     @Test
     public void addAsync_overwrite_whenSpace() throws Exception {
-        long sequence = ringbuffer.addAsync("item", OVERWRITE).toCompletableFuture().get();
+        long sequence = ringbuffer.addAsync("item").toCompletableFuture().get();
 
         assertEquals(0, sequence);
         assertEquals(0, ringbuffer.headSequence());
@@ -268,7 +267,7 @@ public abstract class RingbufferAbstractTest extends HazelcastTestSupport {
             long oldTail = ringbuffer.tailSequence();
 
             String item = String.valueOf(iteration);
-            long sequence = ringbuffer.addAsync(item, OVERWRITE).toCompletableFuture().get();
+            long sequence = ringbuffer.addAsync(item).toCompletableFuture().get();
             long expectedSequence = oldTail + 1;
 
             assertEquals(expectedSequence, sequence);

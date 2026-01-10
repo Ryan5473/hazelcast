@@ -167,7 +167,7 @@ public interface Ringbuffer<E> extends DistributedObject {
      * Adds an item to the tail of the Ringbuffer. If there is no space in the
      * Ringbuffer, the add will overwrite the oldest item in the ringbuffer no
      * matter what the TTL is. For more control on this behavior, check the
-     * {@link #addAsync(Object, OverflowPolicy)} and the {@link OverflowPolicy}.
+     * {@link #addAsync(Object)} and the {@link OverflowPolicy}.
      * <p>
      * The returned value is the sequence of the added item. Using this sequence
      * you can read the added item.
@@ -193,7 +193,7 @@ public interface Ringbuffer<E> extends DistributedObject {
      * @param item the item to add.
      * @return the sequence of the added item.
      * @throws NullPointerException if item is null.
-     * @see #addAsync(Object, OverflowPolicy)
+     * @see #addAsync(Object)
      */
     long add(@Nonnull E item);
 
@@ -231,12 +231,11 @@ public interface Ringbuffer<E> extends DistributedObject {
      * from being added to the Ringbuffer, keeping the store, primary and the
      * backups consistent.
      *
-     * @param item           the item to add
-     * @param overflowPolicy the OverflowPolicy to use.
+     * @param item the item to add
      * @return the sequenceId of the added item, or -1 if the add failed.
      * @throws NullPointerException if item or overflowPolicy is null.
      */
-    CompletionStage<Long> addAsync(@Nonnull E item, @Nonnull OverflowPolicy overflowPolicy);
+    CompletionStage<Long> addAsync(@Nonnull E item);
 
     /**
      * Reads one item from the Ringbuffer.

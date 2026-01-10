@@ -88,13 +88,13 @@ public class RingbufferSplitBrainProtectionWriteTest extends AbstractSplitBrainP
 
     @Test
     public void addAsync_splitBrainProtection() throws Exception {
-        ring(0).addAsync("123", OverflowPolicy.OVERWRITE).toCompletableFuture().get();
+        ring(0).addAsync("123").toCompletableFuture().get();
     }
 
     @Test
     public void addAsync_noSplitBrainProtection() {
         assertThatThrownBy(() ->
-                ring(3).addAsync("123", OverflowPolicy.OVERWRITE).toCompletableFuture().get()
+                ring(3).addAsync("123").toCompletableFuture().get()
         )
                 .hasCauseInstanceOf(SplitBrainProtectionException.class);
     }

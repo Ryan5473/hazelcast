@@ -32,8 +32,8 @@ public abstract class AbstractRingbufferNullTest extends HazelcastTestSupport {
     @Test
     public void testNullability() {
         assertThrowsNPE(r -> r.add(null));
-        assertThrowsNPE(r -> r.addAsync(null, OverflowPolicy.OVERWRITE));
-        assertThrowsNPE(r -> r.addAsync("", null));
+        assertThrowsNPE(r -> r.addAsync(null));
+        assertThrowsNPE(r -> r.addAsync(""));
         assertThrowsNPE(r -> r.addAllAsync(null, OverflowPolicy.OVERWRITE));
         assertThrowsNPE(r -> r.addAllAsync(singletonList(""), null));
     }

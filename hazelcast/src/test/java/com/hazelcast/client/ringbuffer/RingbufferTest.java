@@ -190,7 +190,7 @@ public class RingbufferTest extends HazelcastTestSupport {
 
     @Test
     public void addAsync() throws Exception {
-        Future<Long> f = clientRingbuffer.addAsync("foo", OVERWRITE).toCompletableFuture();
+        Future<Long> f = clientRingbuffer.addAsync("foo").toCompletableFuture();
         Long result = f.get();
 
         assertEquals(Long.valueOf(serverRingbuffer.headSequence()), result);
